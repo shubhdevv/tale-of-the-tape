@@ -1,12 +1,13 @@
 // Tale of the Tape — UFC higher or lower.
 (() => {
   const $ = (sel) => document.querySelector(sel);
+  const root = $('#ufc');
   const stage = $('#ufcStage'), track = $('#ufcTrack'), vs = $('#ufcVs'), overlay = $('#ufcOverlay');
-  const scoreEl = $('#ufcScore'), bestEl = $('#ufcBest'), catEl = $('#ufcCat');
+  const scoreEl = $('#ufcScore'), bestEl = $('#ufcBest'), catEl = $('#ufcCat'), acctEl = $('#ufcAcct');
   if (!stage) return;
 
   // ---------------------------------------------------------------- categories
-  const GROUPS = { rec: ['🏆', 'Record'], str: ['🥊', 'Striking'], gr: ['🤼', 'Grappling'], phy: ['📏', 'Physical'] };
+  const GROUPS = { rec: 'Record', str: 'Striking', gr: 'Grappling', phy: 'Physical' };
   // k: stat key · l: label · f: format · hi/lo: button words (defaults depend on format)
   const CATS = [
     { k: 'wins', g: 'rec', l: 'UFC wins' },
@@ -85,9 +86,178 @@
   // ---------------------------------------------------------------- state
   let pool = [], spread = {}, meta = null;
   let left, right, cat, score = 0, playing = false, busy = false;
-  let best = Number(localStorage.getItem('ufc-best')) || 0;
+  let best = 0;
   let recentCats = [], recentIds = [];
   bestEl.textContent = best;
+
+  // ---------------------------------------------------------------- account + API
+  let user = null;          // { username, best, games } once logged in
+  let authReady = false;    // true after /api/me has answered
+  let runReq = null;        // Promise<{ id }> for the game in progress
+  let lastResult = null;    // the last game-over screen, so the leaderboard can return to it
+
+  async function api(method, path, data) {
+    const res = await fetch('/api/' + path, {
+      method,
+      credentials: 'same-origin',
+      headers: method === 'GET' ? {} : { 'content-type': 'application/json' },
+      body: method === 'GET' ? undefined : JSON.stringify(data ?? {}),
+    });
+    let out = {};
+    try { out = await res.json(); } catch { /* empty or non-JSON body */ }
+    if (!res.ok) throw Object.assign(new Error(out.error || `Server error (${res.status})`), { status: res.status });
+    return out;
+  }
+
+  // Guests keep their personal best in this browser; logged-in players get it from the server.
+  const guestBest = () => { try { return Number(localStorage.getItem('ufc-best')) || 0; } catch { return 0; } };
+  const saveGuestBest = (n) => { try { localStorage.setItem('ufc-best', n); } catch { /* storage blocked */ } };
+
+  const ICON = {
+    rank: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M2 13h6v9H2zM9 4h6v18H9zM16 9h6v13h-6z"/></svg>',
+    out: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="square" aria-hidden="true"><path d="M10 3H4v18h6M15 7l5 5-5 5M20 12H9"/></svg>',
+    x: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>',
+  };
+
+  // every screen that isn't the live round goes through here
+  function openOverlay(html) {
+    // photo/data credits scroll with the screen's content instead of floating over it
+    const credits = $('#ufcCredits').innerHTML;
+    overlay.innerHTML = html + (credits ? `<p class="ov-credits">${credits}</p>` : '');
+    overlay.classList.remove('hidden');
+    root.classList.remove('in-round');
+  }
+
+  function setUser(u) {
+    user = u;
+    best = u ? u.best : guestBest();
+    bestEl.textContent = best;
+    acctEl.hidden = false;
+    const rankBtn = `<button type="button" class="acct-btn" data-act="lb" title="Rankings" aria-label="Rankings">${ICON.rank}</button>`;
+    acctEl.innerHTML = u
+      ? `${rankBtn}
+         <div class="ufc-score acct-name"><span>Fighter</span><b title="${esc(u.username)}">${esc(u.username)}</b></div>
+         <button type="button" class="acct-btn" data-act="out" title="Log out" aria-label="Log out">${ICON.out}</button>`
+      : `${rankBtn}<button type="button" class="acct-login" data-act="in">Log in</button>`;
+  }
+
+  acctEl.addEventListener('click', async (e) => {
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    if (!act || root.classList.contains('in-round')) return; // not mid-round
+    if (act === 'lb') return showLeaderboard();
+    if (act === 'in') {
+      const r = lastResult;
+      if (r && !user && r.score > 0 && ['pending', 'guest'].includes(r.saved)) return renderGameOver(r, 'login');
+      return authForm('login', { back: r ? () => renderGameOver(r) : showStart });
+    }
+    if (act === 'out') {
+      try { await api('POST', 'logout'); } catch { /* the cookie is cleared either way on next load */ }
+      playing = false; lastResult = null;
+      setUser(null);
+      showStart();
+    }
+  });
+
+  // The log-in / sign-up panel: on its own, or beside a guest's result (claim = that result).
+  function authPanel(mode, claim) {
+    const signup = mode === 'signup';
+    const head = claim
+      ? (signup ? `Put your name on that ${claim.score}` : `Log in to keep that ${claim.score}`)
+      : (signup ? 'Pick your fight name' : 'Welcome back');
+    const sub = claim
+      ? (signup ? 'Choose a username and this score goes straight onto the rankings.' : 'This score goes onto your record the moment you log in.')
+      : (signup ? 'Usernames are one of a kind. Your best score sits next to yours on the rankings.' : 'Log in and every fight counts toward the rankings.');
+    return `
+      <section class="auth" data-mode="${mode}">
+        <h2 class="auth-head">${esc(head)}</h2>
+        <p class="auth-sub">${sub}</p>
+        <div class="seg" role="tablist" aria-label="Account">
+          <button type="button" role="tab" data-mode="signup" aria-selected="${signup}">New here</button>
+          <button type="button" role="tab" data-mode="login" aria-selected="${!signup}">I have an account</button>
+        </div>
+        <form id="ufcAuth" novalidate>
+          <label><span>Username</span>
+            <input name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="20" required
+              ${signup ? 'pattern="[A-Za-z0-9_]{3,20}" placeholder="3–20 letters, numbers or _"' : ''}>
+          </label>
+          <label><span>Password</span>
+            <input name="password" type="password" autocomplete="${signup ? 'new-password' : 'current-password'}" maxlength="128" required
+              ${signup ? 'minlength="8" placeholder="8 characters or more"' : ''}>
+          </label>
+          <div class="auth-err" role="alert"></div>
+          <button class="btn red wide" type="submit">${claim ? 'Save my score' : signup ? 'Create account' : 'Log in'}</button>
+        </form>
+      </section>`;
+  }
+
+  // Wires up a rendered authPanel inside `box`.
+  function bindAuth(box, { onSwitch, onDone, focus = true }) {
+    const form = box.querySelector('#ufcAuth'), err = box.querySelector('.auth-err');
+    const signup = box.querySelector('.auth').dataset.mode === 'signup';
+    box.querySelectorAll('.seg [data-mode]').forEach((b) => b.addEventListener('click', () => onSwitch(b.dataset.mode)));
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const username = form.username.value.trim(), password = form.password.value;
+      if (!username || !password) return void (err.textContent = 'Fill in both fields.');
+      if (signup && !/^[A-Za-z0-9_]{3,20}$/.test(username)) return void (err.textContent = 'Usernames are 3–20 letters, numbers or underscores.');
+      if (signup && password.length < 8) return void (err.textContent = 'Passwords need at least 8 characters.');
+      const btn = form.querySelector('[type=submit]');
+      btn.disabled = true; err.textContent = '';
+      try {
+        const { user: u } = await api('POST', signup ? 'signup' : 'login', { username, password });
+        setUser(u);
+        await onDone();
+      } catch (ex) {
+        err.textContent = ex.message;
+        btn.disabled = false;
+      }
+    });
+    if (focus) setTimeout(() => form.username.focus({ preventScroll: true }), 50);
+  }
+
+  function authForm(mode = 'login', { back = showStart } = {}) {
+    openOverlay(`
+      <div class="ov ov-auth">
+        <button type="button" class="back" id="ufcBack">← Back</button>
+        ${authPanel(mode, null)}
+      </div>`);
+    $('#ufcBack').addEventListener('click', back);
+    bindAuth(overlay, { onSwitch: (m) => authForm(m, { back }), onDone: back });
+  }
+
+  async function showLeaderboard() {
+    const back = lastResult ? () => renderGameOver(lastResult) : showStart;
+    openOverlay(`
+      <div class="ov ov-lb">
+        <button type="button" class="back" id="ufcBack">← Back</button>
+        <div class="tag gold">Rankings</div>
+        <h2 class="lb-title">Pound for pound</h2>
+        <div class="lb" id="ufcLb"><div class="lb-empty">Pulling up the rankings…</div></div>
+      </div>`);
+    $('#ufcBack').addEventListener('click', back);
+    $('#ufcBack').focus({ preventScroll: true });
+    const box = $('#ufcLb');
+    try {
+      const { top, me, players } = await api('GET', 'leaderboard');
+      if (!box.isConnected) return;
+      const login = !user ? ' <button type="button" class="inline" id="ufcLbLogin">Log in</button> to get on it.' : '';
+      if (!top.length) {
+        box.innerHTML = `<div class="lb-empty">Nobody on the board yet. The first name up there could be yours.${login}</div>`;
+      } else {
+        const row = (r, cls = '') => `
+          <li class="${cls}"><span class="lb-rank">${r.rank}</span><span class="lb-name">${esc(r.username)}</span>
+          <span class="lb-games">${r.games} ${r.games === 1 ? 'fight' : 'fights'}</span><b class="lb-best">${r.best}</b></li>`;
+        const mine = me && me.rank && !top.some((r) => r.rank === me.rank) ? `<ol class="lb-me">${row(me, 'me')}</ol>` : '';
+        box.innerHTML = `
+          <ol class="lb-list">${top.map((r) => row(r, me && r.rank === me.rank ? 'me' : '')).join('')}</ol>${mine}
+          <div class="lb-foot">${players} ranked${me && !me.rank ? '. Get one right to join them.' : '.'}${login}</div>`;
+        box.querySelector('.me')?.scrollIntoView({ block: 'nearest' });
+      }
+      $('#ufcLbLogin')?.addEventListener('click', () => authForm('login', { back: showLeaderboard }));
+    } catch (ex) {
+      if (box.isConnected) box.innerHTML = `<div class="lb-empty">Couldn't load the rankings: ${esc(ex.message)}</div>`;
+    }
+  }
 
   // Difficulty ramps up: early rounds use famous fighters and obvious gaps.
   function tier(s) {
@@ -178,7 +348,7 @@
   function setCategory(c) {
     catEl.classList.add('swap');
     setTimeout(() => {
-      catEl.innerHTML = `<span>${GROUPS[c.g][0]}</span><span class="grp">${GROUPS[c.g][1]} ·</span><span>${esc(capital(c.short))}</span>`;
+      catEl.innerHTML = `<span class="grp">${GROUPS[c.g]}</span><span>${esc(capital(c.short))}</span>`;
       catEl.classList.remove('swap');
     }, 150);
   }
@@ -198,6 +368,9 @@
 
   // ---------------------------------------------------------------- game flow
   function start() {
+    lastResult = null;
+    runReq = api('POST', 'runs');
+    runReq.catch(() => {}); // reported on the game-over screen
     setScore(0);
     recentCats = []; recentIds = [];
     left = pool[rand(Math.min(60, pool.length))];
@@ -212,6 +385,7 @@
     setCategory(cat);
     resetVs();
     overlay.classList.add('hidden');
+    root.classList.add('in-round');
     playing = true; busy = false;
     setTimeout(() => rp.querySelector('button')?.focus({ preventScroll: true }), 350);
   }
@@ -281,46 +455,148 @@
   function gameOver(a, b, ranOut = false) {
     playing = false;
     const newBest = score > best;
-    if (newBest) { best = score; localStorage.setItem('ufc-best', best); bestEl.textContent = best; }
-    const cmp = a == null ? '' : `
-      <div class="ov-cmp">
-        <div><span>${esc(left.n)}</span><b>${fmt(cat, a)}</b></div>
-        <div class="mid">${esc(cat.short)}</div>
-        <div><span>${esc(right.n)}</span><b class="miss">${fmt(cat, b)}</b></div>
+    if (newBest) { best = score; bestEl.textContent = best; if (!user) saveGuestBest(best); }
+    const result = {
+      score, newBest, ranOut, share: shareUrl(), saved: 'pending',
+      cmp: a == null ? null : { ln: left.n, rn: right.n, a: fmt(cat, a), b: fmt(cat, b), cat: cat.short },
+    };
+    lastResult = result;
+    result.finishing = saveScore(result);
+    renderGameOver(result);
+  }
+
+  function applySaved(result, r) {
+    result.saved = 'ok';
+    result.rankNo = r.rank;
+    best = r.best; bestEl.textContent = best;
+    if (user) user.best = r.best;
+  }
+
+  async function saveScore(result) {
+    try {
+      result.runId = (await runReq).id;
+      const r = await api('POST', `runs/${result.runId}/finish`, { score: result.score });
+      if (r.saved) applySaved(result, r);
+      else result.saved = result.score > 0 ? 'guest' : 'guest-zero';
+    } catch (ex) {
+      result.saved = 'error';
+      result.err = ex.message;
+    }
+    redraw(result);
+  }
+
+  // a guest logged in from the game-over screen: attach that game to the account
+  async function claimScore(result) {
+    try {
+      await result.finishing; // the game may still be on its way to the server
+      if (!result.runId) throw new Error('this game never reached the server');
+      applySaved(result, await api('POST', `runs/${result.runId}/claim`));
+      result.newBest = result.score >= best && result.score > 0;
+    } catch (ex) {
+      result.saved = 'error';
+      result.err = ex.message;
+    }
+    redraw(result);
+  }
+
+  function statusHtml(r) {
+    switch (r.saved) {
+      case 'pending': return user ? 'Saving…' : '';
+      case 'ok': return r.rankNo ? `Saved. You're <b>#${r.rankNo}</b> in the rankings.` : 'Saved.';
+      case 'guest-zero':
+        return user
+          ? `Logged in as <b>${esc(user.username)}</b>. Every fight counts from here.`
+          : 'Nothing to save on a zero. <button type="button" class="inline" data-act="login">Log in</button> and your next fight counts.';
+      case 'error': return `Couldn't save this one: ${esc(r.err || 'server error')}`;
+      default: return '';
+    }
+  }
+  function bindStatus() {
+    overlay.querySelector('.over-status [data-act=login]')
+      ?.addEventListener('click', () => authForm('login', { back: () => renderGameOver(lastResult) }));
+  }
+  // update just the status line, so a half-typed login form beside it survives
+  function redraw(r) {
+    const el = lastResult === r && overlay.querySelector('.over-status');
+    if (el) { el.innerHTML = statusHtml(r); bindStatus(); }
+  }
+
+  function tapeHtml(ln, rn, rows) {
+    return `
+      <div class="tape">
+        <div class="tape-head"><span>${esc(ln)}</span><span class="vs">vs</span><span>${esc(rn)}</span></div>
+        ${rows.map(([k, a, b, miss]) => `
+          <div class="tape-row"><b class="t-l">${a}</b><span class="t-k">${esc(k)}</span><b class="t-r ${miss ? 'miss' : ''}">${b}</b></div>`).join('')}
       </div>`;
-    overlay.innerHTML = `
-      <div class="ov">
-        <div class="ov-kicker ${newBest ? 'gold' : ''}">${ranOut ? 'You ran the table' : newBest ? 'New personal best' : 'Fight over'}</div>
-        <div class="ov-score">${score}</div>
-        <div class="ov-rank">${rank(score)}</div>
-        ${cmp || '<div style="height:24px"></div>'}
-        <div class="ov-btns">
-          <button class="btn-red" id="ufcAgain" type="button">Run it back</button>
-          <a class="btn-x" href="${esc(shareUrl())}" target="_blank" rel="noopener">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>
-            Share score
-          </a>
+  }
+
+  function renderGameOver(r, authMode = 'signup') {
+    const guestSave = !user && r.score > 0 && ['pending', 'guest'].includes(r.saved);
+    const kicker = r.ranOut ? 'You ran the table' : r.newBest ? 'New personal best' : 'Fight over';
+    openOverlay(`
+      <div class="ov ov-over ${guestSave ? 'split' : ''}">
+        <div class="over-main">
+          <div class="tag ${r.newBest ? 'gold' : ''}">${kicker}</div>
+          <div class="over-score"><b>${r.score}</b><span>${r.score === 1 ? 'correct call' : 'correct calls'}</span></div>
+          <div class="over-rank">${rank(r.score)}</div>
+          ${r.cmp ? tapeHtml(r.cmp.ln, r.cmp.rn, [[r.cmp.cat, r.cmp.a, r.cmp.b, true]]) : ''}
+          <div class="cta">
+            <button class="btn red" id="ufcAgain" type="button">Run it back</button>
+            <a class="btn dark" href="${esc(r.share)}" target="_blank" rel="noopener">${ICON.x} Post</a>
+            <button class="btn dark icon" id="ufcLbOpen" type="button" title="Rankings" aria-label="Rankings">${ICON.rank}</button>
+          </div>
+          <div class="over-status" aria-live="polite">${statusHtml(r)}</div>
         </div>
-        <div class="ov-foot">Best: ${best}</div>
-      </div>`;
-    overlay.classList.remove('hidden');
+        ${guestSave ? '<div class="over-side" id="ufcSide"></div>' : ''}
+      </div>`);
     $('#ufcAgain').addEventListener('click', start);
+    $('#ufcLbOpen').addEventListener('click', () => showLeaderboard());
+    bindStatus();
+    if (guestSave) bindClaim(r, authMode);
     $('#ufcAgain').focus({ preventScroll: true });
   }
 
+  function bindClaim(r, mode) {
+    const side = $('#ufcSide');
+    side.innerHTML = authPanel(mode, r);
+    bindAuth(side, {
+      focus: false, // don't pop the phone keyboard over the result
+      onSwitch: (m) => bindClaim(r, m),
+      onDone: async () => {
+        r.saved = 'pending';
+        renderGameOver(r);
+        await claimScore(r);
+      },
+    });
+  }
+
   function showStart() {
-    overlay.innerHTML = `
-      <div class="ov">
-        <div class="ov-kicker">UFC higher or lower</div>
-        <div class="ov-title">Tale of the Tape</div>
-        <p>Is the fighter on the right higher or lower than the one on the left? One wrong call and you're out.</p>
-        <div class="ov-chips">
-          <span>${pool.length || '700'}+ fighters</span><span>${CATS.length} stats</span><span>Record · Striking · Grappling · Physical</span>
+    lastResult = null;
+    const guest = authReady && !user;
+    const [a, b] = pool;
+    let tape = '';
+    if (a && b) {
+      const rows = ['height', 'reach', 'wins']
+        .map((k) => CATS.find((c) => c.k === k))
+        .filter((c) => val(a, c) != null && val(b, c) != null)
+        .map((c) => [capital(c.short), fmt(c, val(a, c)), fmt(c, val(b, c))]);
+      tape = tapeHtml(a.n, b.n, rows);
+    }
+    openOverlay(`
+      <div class="ov ov-start">
+        <div class="tag">UFC higher or lower</div>
+        <h1 class="poster"><span>Tale of</span><span class="red">the Tape</span></h1>
+        <p class="lede">${user ? `Welcome back, <b>${esc(user.username)}</b>. ` : ''}Two fighters, one stat. Is the fighter on the right higher or lower? Miss once and it's over.</p>
+        ${tape}
+        <div class="cta">
+          <button class="btn red big" id="ufcStart" type="button" ${pool.length ? '' : 'disabled'}>${pool.length ? 'Start fight' : 'Loading fighters…'}</button>
+          <button class="btn dark" id="ufcLbOpen" type="button">${ICON.rank} Rankings</button>
         </div>
-        <button class="btn-red" id="ufcStart" type="button" ${pool.length ? '' : 'disabled'}>${pool.length ? 'Start fight' : 'Loading fighters…'}</button>
-        <div class="ov-foot">Use <kbd>↑</kbd> <kbd>↓</kbd> keys to play</div>
-      </div>`;
+        <p class="fine">${pool.length ? pool.length.toLocaleString('en-US') : '1,800+'} fighters / ${CATS.length} stats / arrow keys work too${guest ? `<br>No sign-up needed to play. <button type="button" class="inline" id="ufcLogin">Log in</button> to keep your scores.` : ''}</p>
+      </div>`);
     $('#ufcStart').addEventListener('click', start);
+    $('#ufcLbOpen').addEventListener('click', () => showLeaderboard());
+    $('#ufcLogin')?.addEventListener('click', () => authForm('login'));
   }
 
   // keyboard: ↑ higher, ↓ lower, Enter to (re)start, only while the game is on screen
@@ -336,6 +612,13 @@
 
   // ---------------------------------------------------------------- boot
   showStart();
+  api('GET', 'me')
+    .then(({ user: u }) => setUser(u))
+    .catch(() => setUser(null))
+    .finally(() => {
+      authReady = true;
+      if (overlay.querySelector('#ufcStart')) showStart(); // refresh only the plain start screen
+    });
   fetch('ufc.json')
     .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
     .then((d) => {
@@ -356,7 +639,7 @@
         `Stats from <a href="http://ufcstats.com" target="_blank" rel="noopener">UFCStats.com</a> via ` +
         `<a href="https://github.com/Greco1899/scrape_ufc_stats" target="_blank" rel="noopener">scrape_ufc_stats</a>, UFC fights only, updated ${creditDate}. ` +
         `Photos from Wikimedia Commons (tap <b>i</b> on a photo for its license). Not affiliated with the UFC.`;
-      showStart();
+      if (overlay.querySelector('#ufcStart')) showStart(); // don't replace the login form or leaderboard
     })
     .catch((err) => {
       overlay.innerHTML = `<div class="ov"><div class="ov-kicker">Couldn't load fighters</div><p>${esc(err.message)}. Run <code>npm run build:ufc</code> and refresh.</p></div>`;

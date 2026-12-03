@@ -14,8 +14,8 @@ const CACHE = path.resolve('data', 'ufc-cache');
 const OUT = path.resolve('public', 'ufc.json');
 const SRC = 'https://raw.githubusercontent.com/Greco1899/scrape_ufc_stats/main/';
 const UA = 'TaleOfTheTape/1.0 (personal UFC trivia game; Node.js fetch)';
-const MIN_FIGHTS = 5; // fighters need at least this many UFC fights to be in the game
-const KEEP_WITHOUT_PHOTO = 12; // ...and a photo, unless they have this many fights
+const MIN_FIGHTS = 3; // fighters need at least this many UFC fights to be in the game (1–2 fights give noisy stats)
+const KEEP_WITHOUT_PHOTO = 0; // fighters without a Wikipedia photo still play, shown as an initials card
 const REFRESH = process.argv.includes('--refresh');
 
 fs.mkdirSync(CACHE, { recursive: true });
@@ -262,8 +262,10 @@ async function wikiLookup(titles) {
   for (let attempt = 0; ; attempt++) {
     try {
       const res = await fetch(url, { headers: { 'user-agent': UA }, signal: AbortSignal.timeout(30_000) });
-      if (res.status === 429 && attempt < 4) { await sleep(5000 * (attempt + 1)); continue; }
-      const j = await res.json();
+      const text = await res.text();
+      // Wikipedia answers rate limiting with a non-JSON body (not always a 429), so back off on anything unexpected.
+      if (!res.ok || !text.startsWith('{')) throw new Error(`Wikipedia HTTP ${res.status}: ${text.slice(0, 80)}`);
+      const j = JSON.parse(text);
       const q = j.query ?? {};
       const hop = (list) => new Map((list ?? []).map((x) => [x.from, x.to]));
       const norm = hop(q.normalized), redir = hop(q.redirects);
@@ -274,8 +276,10 @@ async function wikiLookup(titles) {
         return [t, pages.get(k)];
       }));
     } catch (err) {
-      if (attempt >= 4) throw err;
-      await sleep(3000);
+      if (attempt >= 6) throw err;
+      const wait = 15_000 * 2 ** attempt; // 15 s, 30 s, 1 min, 2 min…
+      log(`  Wikipedia: ${err.message.slice(0, 100)}, retrying in ${wait / 1000}s`);
+      await sleep(wait);
     }
   }
 }
@@ -297,7 +301,8 @@ async function addPhotos(list) {
           cache[n] = { title: p.title, img: p.thumbnail?.source ?? null, file: p.pageimage ?? null };
         } else still.push(n);
       }
-      await sleep(250);
+      fs.writeFileSync(cacheFile, JSON.stringify(cache)); // keep progress if a later batch fails
+      await sleep(1500);
     }
     log(`  "${suffix || 'exact'}": matched ${todo.length - still.length}`);
     todo = still;
