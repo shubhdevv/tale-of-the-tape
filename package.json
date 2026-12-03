@@ -8,8 +8,10 @@
     "node": ">=22"
   },
   "scripts": {
-    "dev": "node scripts/serve.mjs",
-    "start": "node scripts/serve.mjs",
+    "dev": "wrangler d1 migrations apply tale-of-the-tape --local && wrangler pages dev public --port 3000",
+    "start": "npm run dev",
+    "serve:static": "node scripts/serve.mjs",
+    "db:migrate": "wrangler d1 migrations apply tale-of-the-tape --remote",
     "build:ufc": "node scripts/build-ufc.mjs",
     "deploy": "wrangler pages deploy public --project-name tale-of-the-tape --branch main --commit-dirty=true"
   },

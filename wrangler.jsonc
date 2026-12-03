@@ -2,5 +2,13 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "tale-of-the-tape",
   "compatibility_date": "2026-11-03",
-  "pages_build_output_dir": "public"
+  "pages_build_output_dir": "public",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tale-of-the-tape",
+      "database_id": "92e3fe0a-ba64-40f9-afb6-095e5820cc35",
+      "migrations_dir": "migrations"
+    }
+  ]
 }
